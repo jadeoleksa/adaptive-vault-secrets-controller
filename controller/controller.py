@@ -1,13 +1,19 @@
+import hmac
 import json
 import math
 import os
+import re
 import time
 from collections import defaultdict
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
 import requests
 
-VAULT_URL = os.getenv("VAULT_URL", "http://vault.security.svc:8200")
+VAULT_URL = os.getenv("VAULT_URL", "https://vault.security.svc:8200")
 VAULT_TOKEN = os.getenv("VAULT_TOKEN", "")
+VAULT_CA_PATH = os.getenv("VAULT_CA_PATH", "")
+WEBHOOK_TOKEN = os.getenv("WEBHOOK_TOKEN", "")
+
 K8S_API = os.getenv("K8S_API", "https://kubernetes.default.svc")
 K8S_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 K8S_CA_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
@@ -19,6 +25,9 @@ R_CRIT = float(os.getenv("MODEL_R_CRIT", "0.8"))
 TTL_BASE = int(os.getenv("TTL_BASE", "3600"))
 TTL_MIN = int(os.getenv("TTL_MIN", "300"))
 DRY_RUN = os.getenv("DRY_RUN", "true").lower() == "true"
+
+MAX_BODY_SIZE = 65536
+K8S_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,251}[a-z0-9])?$")
 
 PRIORITY_SCORES = {
     "Notice": 0.15,
@@ -36,6 +45,16 @@ RULE_WEIGHTS = {
     "Launch Privileged Container": 1.00,
     "Unexpected outbound connection": 0.50,
 }
+
+
+def _mask_lease(lease_id: str) -> str:
+    if len(lease_id) <= 6:
+        return "***"
+    return f"***{lease_id[-6:]}"
+
+
+def _is_valid_k8s_name(value: str) -> bool:
+    return bool(value and K8S_NAME_RE.match(value))
 
 
 class RiskEngine:
@@ -76,17 +95,24 @@ class RiskEngine:
 def apply_vault_policy(engine: RiskEngine, pod_id: str, lease_id: str, risk: float) -> int:
     now = time.time()
     headers = {"X-Vault-Token": VAULT_TOKEN}
+    verify = VAULT_CA_PATH if VAULT_CA_PATH and os.path.exists(VAULT_CA_PATH) else True
+    masked = _mask_lease(lease_id)
 
     if risk >= R_CRIT:
         if DRY_RUN:
-            print(f"[DRY-RUN][VAULT] Would REVOKE lease={lease_id} pod={pod_id} risk={risk:.3f}")
+            print(f"[DRY-RUN][VAULT] Would REVOKE lease={masked} pod={pod_id} risk={risk:.3f}")
             return 0
-        requests.put(
-            f"{VAULT_URL}/v1/sys/leases/revoke",
-            json={"lease_id": lease_id},
-            headers=headers,
-            timeout=5,
-        )
+        try:
+            resp = requests.put(
+                f"{VAULT_URL}/v1/sys/leases/revoke",
+                json={"lease_id": lease_id},
+                headers=headers,
+                timeout=5,
+                verify=verify,
+            )
+            resp.raise_for_status()
+        except requests.RequestException as exc:
+            print(f"[ERROR][VAULT] Failed to revoke lease={masked} pod={pod_id}: {exc}")
         return 0
 
     new_ttl = max(TTL_MIN, int(TTL_BASE * (1.0 - (risk ** ALPHA))))
@@ -94,25 +120,39 @@ def apply_vault_policy(engine: RiskEngine, pod_id: str, lease_id: str, risk: flo
         return engine.last_ttl.get(pod_id, TTL_BASE)
 
     if DRY_RUN:
-        print(f"[DRY-RUN][VAULT] Would RENEW lease={lease_id} pod={pod_id} new_ttl={new_ttl}s risk={risk:.3f}")
-    else:
-        requests.put(
+        print(f"[DRY-RUN][VAULT] Would RENEW lease={masked} pod={pod_id} new_ttl={new_ttl}s risk={risk:.3f}")
+        engine.last_ttl[pod_id] = new_ttl
+        engine.last_renew_ts[pod_id].append(now)
+        return new_ttl
+
+    try:
+        resp = requests.put(
             f"{VAULT_URL}/v1/sys/leases/renew",
             json={"lease_id": lease_id, "increment": new_ttl},
             headers=headers,
             timeout=5,
+            verify=verify,
         )
-    engine.last_ttl[pod_id] = new_ttl
-    engine.last_renew_ts[pod_id].append(now)
+        resp.raise_for_status()
+        engine.last_ttl[pod_id] = new_ttl
+        engine.last_renew_ts[pod_id].append(now)
+    except requests.RequestException as exc:
+        print(f"[ERROR][VAULT] Failed to renew lease={masked} pod={pod_id}: {exc}")
     return new_ttl
 
 
 def isolate_kubernetes_pod(namespace: str, pod_name: str):
+    if not (_is_valid_k8s_name(namespace) and _is_valid_k8s_name(pod_name)):
+        print("[WARN][K8S] Rejected invalid namespace or pod name")
+        return
+
     if DRY_RUN:
         print(f"[DRY-RUN][K8S] Would label pod={namespace}/{pod_name} security-status=compromised")
         return
+
     if not os.path.exists(K8S_TOKEN_PATH):
         return
+
     with open(K8S_TOKEN_PATH, "r", encoding="utf-8") as f:
         token = f.read().strip()
 
@@ -123,21 +163,58 @@ def isolate_kubernetes_pod(namespace: str, pod_name: str):
     }
     patch = {"metadata": {"labels": {"security-status": "compromised"}}}
     url = f"{K8S_API}/api/v1/namespaces/{namespace}/pods/{pod_name}"
-    requests.patch(url, json=patch, headers=headers, timeout=5, verify=verify)
+    try:
+        resp = requests.patch(url, json=patch, headers=headers, timeout=5, verify=verify)
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        print(f"[ERROR][K8S] Failed to isolate pod={namespace}/{pod_name}: {exc}")
 
 
 engine = RiskEngine()
 
 
 class FalcoWebhookHandler(BaseHTTPRequestHandler):
-    def do_POST(self):
-        length = int(self.headers.get("Content-Length", 0))
-        payload = json.loads(self.rfile.read(length).decode("utf-8"))
-        fields = payload.get("output_fields", {})
-        pod = fields.get("k8s.pod.name", "unknown-pod")
-        ns = fields.get("k8s.ns.name", "default")
-        risk = engine.push_event(pod, payload.get("rule", ""), payload.get("priority", "Notice"))
+    def do_GET(self):
+        if self.path == "/healthz":
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+            return
+        self.send_response(404)
+        self.end_headers()
 
+    def do_POST(self):
+        if WEBHOOK_TOKEN:
+            provided = self.headers.get("X-Webhook-Token", "")
+            if not hmac.compare_digest(provided, WEBHOOK_TOKEN):
+                self.send_response(401)
+                self.end_headers()
+                return
+
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            self.send_response(400)
+            self.end_headers()
+            return
+
+        if length <= 0 or length > MAX_BODY_SIZE:
+            self.send_response(413 if length > MAX_BODY_SIZE else 400)
+            self.end_headers()
+            return
+
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self.send_response(400)
+            self.end_headers()
+            return
+
+        fields = payload.get("output_fields", {})
+        pod = str(fields.get("k8s.pod.name", "unknown-pod"))
+        ns = str(fields.get("k8s.ns.name", "default"))
+
+        risk = engine.push_event(pod, str(payload.get("rule", "")), str(payload.get("priority", "Notice")))
         lease_id = engine.leases.get(pod)
         if lease_id:
             ttl = apply_vault_policy(engine, pod, lease_id, risk)
@@ -148,6 +225,9 @@ class FalcoWebhookHandler(BaseHTTPRequestHandler):
 
         self.send_response(200)
         self.end_headers()
+
+    def log_message(self, format, *args):
+        return
 
 
 if __name__ == "__main__":
