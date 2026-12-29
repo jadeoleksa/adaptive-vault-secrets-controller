@@ -13,6 +13,7 @@
   desc: Detect attempt to read /etc/shadow or SA token by non-whitelisted proc
   condition: >
     open_read and container and
+    k8s.ns.name = prod-apps and
     (fd.name = /etc/shadow or fd.name startswith /var/run/secrets/kubernetes.io)
   output: >
     Sensitive file read attempt (file=%fd.name pod=%k8s.pod.name proc=%proc.name)
@@ -22,8 +23,9 @@
 - rule: Unexpected outbound connection
   desc: Detect unexpected outbound network connection from app container
   condition: >
-    outbound and container and k8s.ns.name = prod-apps and
-    not fd.sport in (80, 443, 5432, 8200)
+    outbound and container and
+    k8s.ns.name = prod-apps and
+    not fd.sport in (53, 80, 443, 5432, 8200)
   output: >
     Unexpected outbound connection (pod=%k8s.pod.name ns=%k8s.ns.name conn=%fd.name)
   priority: WARNING
