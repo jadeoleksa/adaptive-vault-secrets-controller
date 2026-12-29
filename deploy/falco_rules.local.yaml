@@ -1,0 +1,30 @@
+- rule: Terminal shell in container
+  desc: Detect interactive shell spawned inside application container
+  condition: >
+    spawned_process and container and
+    proc.name in (bash, sh, zsh, dash, ash) and
+    k8s.ns.name = prod-apps
+  output: >
+    Shell spawned in prod container (pod=%k8s.pod.name ns=%k8s.ns.name cmd=%proc.cmdline)
+  priority: CRITICAL
+  tags: [container, shell, mitre_execution]
+
+- rule: Read sensitive file untrusted
+  desc: Detect attempt to read /etc/shadow or SA token by non-whitelisted proc
+  condition: >
+    open_read and container and
+    (fd.name = /etc/shadow or fd.name startswith /var/run/secrets/kubernetes.io)
+  output: >
+    Sensitive file read attempt (file=%fd.name pod=%k8s.pod.name proc=%proc.name)
+  priority: ERROR
+  tags: [filesystem, credentials]
+
+- rule: Unexpected outbound connection
+  desc: Detect unexpected outbound network connection from app container
+  condition: >
+    outbound and container and k8s.ns.name = prod-apps and
+    not fd.sport in (80, 443, 5432, 8200)
+  output: >
+    Unexpected outbound connection (pod=%k8s.pod.name ns=%k8s.ns.name conn=%fd.name)
+  priority: WARNING
+  tags: [network, mitre_command_and_control]
