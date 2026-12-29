@@ -6,7 +6,16 @@ falco:
   json_include_output_property: true
   http_output:
     enabled: true
-    url: "http://adaptive-secrets-controller.security.svc:8080/"
+    url: "https://adaptive-secrets-controller.security.svc:8080/"
+    insecure: false
+    # Optional: pass a shared secret header if webhook auth is enabled on the controller
+    # user_agent: "falco"
+    # ca_cert: /etc/falco/certs/ca.crt
+
+# Uncomment to load your custom rules automatically via Helm
+# customRules:
+#   falco_rules.local.yaml: |
+#     # paste contents of deploy/falco_rules.local.yaml here
 
 resources:
   requests:
